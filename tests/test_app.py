@@ -66,6 +66,35 @@ def frame_ids(client, shot_id):
     return [f["id"] for f in data["frames"]]
 
 
+def frame_rows(client, shot_id):
+    return client.get(f"/shots/{shot_id}.json").get_json()["frames"]
+
+
+def open_order_for(client, shot_id, target_index, accept_json=False, extra=None):
+    """以帧条第 target_index 帧（0 基）为目标走新开单入口。
+
+    提交 prev/target/next 三个 frame_id 与读图时看到的 sha256，
+    模拟摄影师核对三张图后确认。
+    """
+    rows = frame_rows(client, shot_id)
+    prev, target, nxt = rows[target_index - 1], rows[target_index], rows[target_index + 1]
+    form = {
+        "prev_id": str(prev["id"]),
+        "target_id": str(target["id"]),
+        "next_id": str(nxt["id"]),
+        "prev_sha": prev["sha256"],
+        "target_sha": target["sha256"],
+        "next_sha": nxt["sha256"],
+    }
+    if extra:
+        form.update(extra)
+    headers = {"Accept": "application/json"} if accept_json else {}
+    return client.post(
+        f"/shots/{shot_id}/orders", data=form, headers=headers,
+        follow_redirects=not accept_json,
+    )
+
+
 class ReshootTestCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -209,8 +238,7 @@ class ReshootTestCase(unittest.TestCase):
 
     def test_09_open_order_snapshots_three(self):
         shot_id, images = self.seed_shot(5)
-        rv = self.client.post(f"/shots/{shot_id}/orders",
-                              data={"target_position": "2"}, follow_redirects=True)
+        rv = open_order_for(self.client, shot_id, 2)
         self.assertIn("补拍单 #1 已开", rv.get_data(as_text=True))
         order = self.client.get("/orders/1.json").get_json()
         self.assertEqual(order["status"], "open")
@@ -221,20 +249,207 @@ class ReshootTestCase(unittest.TestCase):
             [s["sha256"] for s in order["snapshots"]],
             [hashlib.sha256(images[i]).hexdigest() for i in (1, 2, 3)],
         )
+        # target_position 记录的是建单瞬间目标帧的实际位置（身份建单，不依赖页面旧序号）
+        self.assertEqual(order["target_position"], 2)
+
+    def test_09b_open_order_json_returns_order_id(self):
+        shot_id, _ = self.seed_shot(5)
+        rv = open_order_for(self.client, shot_id, 2, accept_json=True)
+        self.assertEqual(rv.status_code, 200)
+        self.assertEqual(rv.get_json(), {"created": True, "order_id": 1})
 
     def test_10_first_last_frame_cannot_open(self):
+        """首尾帧没有开单入口；绕过页面也凑不出合法三帧（重复 id / 非紧邻都被拒）。"""
         shot_id, _ = self.seed_shot(3)
-        for pos in ("0", "2"):
-            rv = self.client.post(f"/shots/{shot_id}/orders",
-                                  data={"target_position": pos}, follow_redirects=True)
-            self.assertIn("不能选首帧或末帧", rv.get_data(as_text=True))
+        rows = frame_rows(self.client, shot_id)
+        base = {
+            "prev_id": str(rows[0]["id"]), "target_id": str(rows[1]["id"]),
+            "next_id": str(rows[2]["id"]),
+            "prev_sha": rows[0]["sha256"], "target_sha": rows[1]["sha256"],
+            "next_sha": rows[2]["sha256"],
+        }
+        # 重复 id（想把首帧同时当 prev/target）→ 409 不建单
+        invalid = dict(base)
+        invalid["prev_id"] = invalid["target_id"]
+        rv = self.client.post(f"/shots/{shot_id}/orders", data=invalid,
+                              headers={"Accept": "application/json"})
+        self.assertEqual(rv.status_code, 409)
+        self.assertFalse(rv.get_json()["created"])
+        self.assertEqual(
+            self.client.get(f"/shots/{shot_id}.json").get_json()["orders"], []
+        )
+        # 用不存在的帧号凑「首帧开单」→ 报已删除，不建单
+        missing = dict(base)
+        missing["prev_id"] = "9999"
+        rv = self.client.post(f"/shots/{shot_id}/orders", data=missing,
+                              headers={"Accept": "application/json"})
+        self.assertEqual(rv.status_code, 409)
+        self.assertIn("删除", rv.get_json()["error"])
+        self.assertEqual(
+            self.client.get(f"/shots/{shot_id}.json").get_json()["orders"], []
+        )
+
+    def test_10b_open_order_missing_fields_rejected(self):
+        shot_id, _ = self.seed_shot(3)
+        rv = self.client.post(
+            f"/shots/{shot_id}/orders", data={"target_id": "1"},
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(rv.status_code, 409)
+        self.assertIn("不完整", rv.get_json()["error"])
+
+    # ---------- 开单入口并发核对（本次修复重点） ----------
+
+    def _trio_form(self, client, shot_id, target_index):
+        """构造页面确认时会提交的三帧 id + 读图哈希。"""
+        rows = frame_rows(client, shot_id)
+        prev, target, nxt = rows[target_index - 1], rows[target_index], rows[target_index + 1]
+        return {
+            "prev_id": str(prev["id"]), "target_id": str(target["id"]),
+            "next_id": str(nxt["id"]),
+            "prev_sha": prev["sha256"], "target_sha": target["sha256"],
+            "next_sha": nxt["sha256"],
+        }
+
+    def test_09c_front_insert_does_not_retarget_stale_page(self):
+        """旧页按帧位选了第二帧；别窗在最前面插帧后，身份建单仍锁定摄影师看过的三帧。"""
+        shot_id, images = self.seed_shot(5)
+        # 摄影师页面停留在插帧前：记下当时第 1/2/3 帧（0 基 1/2/3）
+        form = self._trio_form(self.client, shot_id, 2)
+        intended_target_id = int(form["target_id"])
+        intended_hashes = [form["prev_sha"], form["target_sha"], form["next_sha"]]
+        # 另一窗口在最前面插一帧：旧的「第 2 帧」位置现在指向另一张图
+        upload(self.client, f"/shots/{shot_id}/frames",
+               make_png((1, 200, 90)), extra={"position": "0"})
+        rows = frame_rows(self.client, shot_id)
+        self.assertEqual(rows[3]["id"], intended_target_id)  # 目标整体后移到第 4 位
+        # 用旧页确认的三帧身份开单：应成功，且留档的就是摄影师看过的三张图
+        rv = self.client.post(f"/shots/{shot_id}/orders", data=form,
+                              headers={"Accept": "application/json"})
+        self.assertEqual(rv.status_code, 200)
+        order_id = rv.get_json()["order_id"]
+        order = self.client.get(f"/orders/{order_id}.json").get_json()
+        self.assertEqual([s["frame_id"] for s in order["snapshots"]],
+                         [int(form["prev_id"]), intended_target_id, int(form["next_id"])])
+        self.assertEqual([s["sha256"] for s in order["snapshots"]], intended_hashes)
+
+    def test_09d_image_swap_before_confirm_rejected(self):
+        """别窗交件把三帧之一换图后，旧页确认 → 哈希对不上，拒绝建单、不写任何单。"""
+        shot_id, _ = self.seed_shot(5)
+        # 摄影师旧页在换图前记下三帧 id 与当时看到的哈希
+        stale_form = self._trio_form(self.client, shot_id, 2)
+        target_id = int(stale_form["target_id"])
+        # 另一窗口开单并交件，把同一目标帧换成新图（frame_id 不变、内容/sha 改变）
+        open_order_for(self.client, shot_id, 2)
+        replacement = make_png((70, 80, 90))
+        upload(self.client, "/orders/1/submit", replacement)
+        self.assertEqual(
+            self.client.get("/orders/1.json").get_json()["status"], "matched"
+        )
+        rows = {r["id"]: r for r in frame_rows(self.client, shot_id)}
+        self.assertNotEqual(rows[target_id]["sha256"], stale_form["target_sha"])
+        before_orders = [o["id"] for o in
+                         self.client.get(f"/shots/{shot_id}.json").get_json()["orders"]]
+        # 摄影师用换图前的旧页确认开第二单
+        rv = self.client.post(f"/shots/{shot_id}/orders", data=stale_form,
+                              headers={"Accept": "application/json"})
+        self.assertEqual(rv.status_code, 409)
+        self.assertFalse(rv.get_json()["created"])
+        self.assertIn("目标", rv.get_json()["error"])
+        # 没有新增任何补拍单
+        after_orders = [o["id"] for o in
+                        self.client.get(f"/shots/{shot_id}.json").get_json()["orders"]]
+        self.assertEqual(after_orders, before_orders)
+
+    def test_09e_trio_frame_deleted_before_confirm_rejected(self):
+        """等待确认期间三帧之一被删 → 提示重选，本次不建单。"""
+        shot_id, _ = self.seed_shot(5)
+        form = self._trio_form(self.client, shot_id, 2)
+        ids = frame_ids(self.client, shot_id)
+        self.client.post(f"/frames/{ids[2]}/delete")  # 删掉目标帧
+        rv = self.client.post(f"/shots/{shot_id}/orders", data=form,
+                              headers={"Accept": "application/json"})
+        self.assertEqual(rv.status_code, 409)
+        self.assertIn("目标一帧已从帧条删除", rv.get_json()["error"])
+        self.assertEqual(
+            self.client.get(f"/shots/{shot_id}.json").get_json()["orders"], []
+        )
+
+    def test_09f_trio_split_by_insert_before_confirm_rejected(self):
+        """等待确认期间在三帧中间插帧 → 不再相邻，拒绝建单。"""
+        shot_id, _ = self.seed_shot(5)
+        form = self._trio_form(self.client, shot_id, 2)
+        upload(self.client, f"/shots/{shot_id}/frames",
+               make_png((8, 8, 8)), extra={"position": "2"})
+        rv = self.client.post(f"/shots/{shot_id}/orders", data=form,
+                              headers={"Accept": "application/json"})
+        self.assertEqual(rv.status_code, 409)
+        self.assertIn("不相邻或次序改变", rv.get_json()["error"])
+        self.assertEqual(
+            self.client.get(f"/shots/{shot_id}.json").get_json()["orders"], []
+        )
+
+    def test_09g_trio_reordered_before_confirm_rejected(self):
+        """等待确认期间三帧被调序拆散 → 拒绝建单。"""
+        shot_id, _ = self.seed_shot(5)
+        form = self._trio_form(self.client, shot_id, 2)
+        ids = frame_ids(self.client, shot_id)
+        moved = [ids[0], ids[2], ids[1], ids[3], ids[4]]  # 交换 prev/target
+        self.client.post(
+            f"/shots/{shot_id}/reorder",
+            data=MultiDict([("order", str(i)) for i in moved]),
+        )
+        rv = self.client.post(f"/shots/{shot_id}/orders", data=form,
+                              headers={"Accept": "application/json"})
+        self.assertEqual(rv.status_code, 409)
+        self.assertIn("次序", rv.get_json()["error"])
+
+    def test_09h_elsewhere_change_trio_intact_still_opens(self):
+        """镜头别处插帧/删帧/调序但三帧仍按原序紧邻且未换图 → 照常开单留档。"""
+        shot_id, images = self.seed_shot(6)
+        form = self._trio_form(self.client, shot_id, 2)
+        # 末尾插帧
+        upload(self.client, f"/shots/{shot_id}/frames", make_png((5, 5, 5)))
+        # 删掉头帧（三帧整体前移，身份与相邻关系不变）
+        ids = frame_ids(self.client, shot_id)
+        self.client.post(f"/frames/{ids[0]}/delete")
+        # 把当前末帧挪到最前：三帧相对次序仍连续
+        ids = frame_ids(self.client, shot_id)
+        self.client.post(
+            f"/shots/{shot_id}/reorder",
+            data=MultiDict([("order", str(ids[-1]))] +
+                           [("order", str(i)) for i in ids[:-1]]),
+        )
+        rv = self.client.post(f"/shots/{shot_id}/orders", data=form,
+                              headers={"Accept": "application/json"})
+        self.assertEqual(rv.status_code, 200)
+        order = self.client.get(f"/orders/1.json").get_json()
+        import hashlib
+        self.assertEqual(
+            [s["sha256"] for s in order["snapshots"]],
+            [hashlib.sha256(images[i]).hexdigest() for i in (1, 2, 3)],
+        )
+        self.assertEqual(
+            [s["frame_id"] for s in order["snapshots"]],
+            [int(form["prev_id"]), int(form["target_id"]), int(form["next_id"])],
+        )
+
+    def test_09i_confirm_archives_three_viewed_blobs(self):
+        """成功开单时留档的三张 BLOB 与摄影师核对的帧内容逐字节一致。"""
+        shot_id, images = self.seed_shot(5)
+        form = self._trio_form(self.client, shot_id, 2)
+        rv = self.client.post(f"/shots/{shot_id}/orders", data=form,
+                              headers={"Accept": "application/json"})
+        order_id = rv.get_json()["order_id"]
+        order = self.client.get(f"/orders/{order_id}.json").get_json()
+        archived = [self.client.get(s["image_url"]).data for s in order["snapshots"]]
+        self.assertEqual(archived, [images[1], images[2], images[3]])
 
     # ---------- 交件判定 ----------
 
     def test_11_happy_path_replace_target(self):
         shot_id, images = self.seed_shot(5)
-        self.client.post(f"/shots/{shot_id}/orders",
-                         data={"target_position": "2"})
+        open_order_for(self.client, shot_id, 2)
         new_png = make_png((90, 90, 90))
         rv = upload(self.client, "/orders/1/submit", new_png,
                     extra=None)
@@ -259,8 +474,7 @@ class ReshootTestCase(unittest.TestCase):
     def test_12_elsewhere_edit_still_matches(self):
         """镜头别处改动（末位插帧、删头帧导致整体移位、调序）不影响替换。"""
         shot_id, images = self.seed_shot(5)
-        self.client.post(f"/shots/{shot_id}/orders",
-                         data={"target_position": "2"})
+        open_order_for(self.client, shot_id, 2)
         # 末尾插一帧
         upload(self.client, f"/shots/{shot_id}/frames", make_png((5, 5, 5)))
         # 删掉首帧：三帧整体前移但仍相邻、仍是原图
@@ -284,8 +498,7 @@ class ReshootTestCase(unittest.TestCase):
 
     def test_13_delete_one_of_trio_mismatch_keeps_strip(self):
         shot_id, images = self.seed_shot(5)
-        self.client.post(f"/shots/{shot_id}/orders",
-                         data={"target_position": "2"})
+        open_order_for(self.client, shot_id, 2)
         ids = frame_ids(self.client, shot_id)
         self.client.post(f"/frames/{ids[1]}/delete")  # 删掉前一帧
         before = frame_hashes(self.client, shot_id)  # 删帧后的帧条即为“照旧”基准
@@ -301,8 +514,7 @@ class ReshootTestCase(unittest.TestCase):
 
     def test_14_insert_between_trio_mismatch(self):
         shot_id, _ = self.seed_shot(5)
-        self.client.post(f"/shots/{shot_id}/orders",
-                         data={"target_position": "2"})
+        open_order_for(self.client, shot_id, 2)
         upload(self.client, f"/shots/{shot_id}/frames", make_png((8, 8, 8)),
                extra={"position": "2"})  # 插到目标帧前面，三帧不再相邻
         upload(self.client, "/orders/1/submit", make_png((9, 9, 9)))
@@ -312,8 +524,7 @@ class ReshootTestCase(unittest.TestCase):
 
     def test_15_reorder_trio_apart_mismatch(self):
         shot_id, _ = self.seed_shot(5)
-        self.client.post(f"/shots/{shot_id}/orders",
-                         data={"target_position": "2"})
+        open_order_for(self.client, shot_id, 2)
         ids = frame_ids(self.client, shot_id)
         # 把前一帧与目标帧交换，三帧被拆散
         moved = [ids[0], ids[2], ids[1], ids[3], ids[4]]
@@ -329,8 +540,7 @@ class ReshootTestCase(unittest.TestCase):
         """开单后目标帧被剪辑员换成别的图：不再是开单原图 → 拒绝替换。"""
         shot_id, _ = self.seed_shot(5)
         ids = frame_ids(self.client, shot_id)
-        self.client.post(f"/shots/{shot_id}/orders",
-                         data={"target_position": "2"})
+        open_order_for(self.client, shot_id, 2)
         # 删第 3 帧再在原位插回一张不同的图（frame_id 也变了）
         self.client.post(f"/frames/{ids[2]}/delete")
         upload(self.client, f"/shots/{shot_id}/frames", make_png((12, 34, 56)),
@@ -344,8 +554,7 @@ class ReshootTestCase(unittest.TestCase):
 
     def test_17_only_first_valid_png_counts(self):
         shot_id, _ = self.seed_shot(5)
-        self.client.post(f"/shots/{shot_id}/orders",
-                         data={"target_position": "2"})
+        open_order_for(self.client, shot_id, 2)
         # 先交无效文件：单仍 open，不消费
         rv = upload(self.client, "/orders/1/submit", b"bad")
         self.assertEqual(self.client.get("/orders/1.json").get_json()["status"], "open")
@@ -382,8 +591,7 @@ class ReshootTestCase(unittest.TestCase):
 
     def test_18_json_submit_returns_verdict(self):
         shot_id, _ = self.seed_shot(3)
-        self.client.post(f"/shots/{shot_id}/orders",
-                         data={"target_position": "1"})
+        open_order_for(self.client, shot_id, 1)
         rv = self.client.post("/orders/1/submit",
                               data={"image": (io.BytesIO(make_png((1, 2, 3))), "n.png")},
                               content_type="multipart/form-data",
@@ -395,8 +603,7 @@ class ReshootTestCase(unittest.TestCase):
     def test_19_persistence_after_restart(self):
         """重启（重新 create_app 指向同一 db 文件）后原图、新图、结论都在。"""
         shot_id, images = self.seed_shot(5)
-        self.client.post(f"/shots/{shot_id}/orders",
-                         data={"target_position": "2"})
+        open_order_for(self.client, shot_id, 2)
         # 先拆散三帧再交件 → mismatch 留档
         ids = frame_ids(self.client, shot_id)
         moved = [ids[0], ids[2], ids[1], ids[3], ids[4]]
@@ -429,8 +636,7 @@ class ReshootTestCase(unittest.TestCase):
         """并发交件：只有第一张有效 PNG 定论，另一张被幂等挡回。"""
         import threading
         shot_id, _ = self.seed_shot(5)
-        self.client.post(f"/shots/{shot_id}/orders",
-                         data={"target_position": "2"})
+        open_order_for(self.client, shot_id, 2)
         results = []
 
         def deliver(color):

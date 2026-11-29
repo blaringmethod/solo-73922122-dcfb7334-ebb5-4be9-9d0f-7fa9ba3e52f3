@@ -29,7 +29,7 @@
   <form method="post" action="{{ url_for('shots.reorder', shot_id=shot.id) }}">
     <ul class="frame-strip" id="frameStrip">
       {% for f in frames %}
-      <li class="frame-cell" data-id="{{ f.id }}">
+      <li class="frame-cell" data-id="{{ f.id }}" data-sha="{{ f.sha256 }}">
         <img src="{{ url_for('shots.frame_image', frame_id=f.id) }}" alt="第 {{ f.position + 1 }} 帧">
         <div class="frame-meta">
           <b>第 <span class="pos-label">{{ f.position + 1 }}</span> 帧</b>
@@ -46,10 +46,8 @@
         </div>
         <div class="order-action">
           {% if not loop.first and not loop.last %}
-          <form method="post" action="{{ url_for('orders.open_order', shot_id=shot.id) }}" class="mini-form">
-            <input type="hidden" name="target_position" value="{{ f.position }}">
-            <button type="submit" class="btn small accent">以此帧开补拍单</button>
-          </form>
+          <button type="button" class="btn small accent open-order"
+                  data-index="{{ loop.index0 }}">以此帧开补拍单</button>
           {% else %}
           <span class="muted small">首尾帧不可开单</span>
           {% endif %}
@@ -63,6 +61,39 @@
   <p class="muted">帧条为空，先上传第一张 PNG。</p>
   {% endif %}
 </section>
+
+{% if frames %}
+<dialog id="orderDialog" class="order-dialog">
+  <form method="post" id="orderForm"
+        action="{{ url_for('orders.open_order', shot_id=shot.id) }}">
+    <h3>开补拍单 · 核对三张图</h3>
+    <p class="muted small">
+      请核对同一条帧条上的<strong>目标图</strong>与前后两张<strong>参照图</strong>。
+      三张图都读取完成后「确认开单」才可点击；确认时若另一窗口已插帧、删帧、调序或换图，
+      系统会要求重选，本次不建单。
+    </p>
+    <ul class="frame-strip confirm-trio" id="confirmTrio">
+      <li class="frame-cell"><img class="confirm-img" data-slot="prev" alt="前一参照帧">
+        <div class="frame-meta"><b>前一参照帧</b><code class="hash confirm-hash" data-slot="prev"></code></div></li>
+      <li class="frame-cell target"><img class="confirm-img" data-slot="target" alt="目标帧">
+        <div class="frame-meta"><b>目标帧（待补拍）</b><code class="hash confirm-hash" data-slot="target"></code></div></li>
+      <li class="frame-cell"><img class="confirm-img" data-slot="next" alt="后一参照帧">
+        <div class="frame-meta"><b>后一参照帧</b><code class="hash confirm-hash" data-slot="next"></code></div></li>
+    </ul>
+    <p class="dialog-status muted small" id="dialogStatus">正在读取三张图…</p>
+    <input type="hidden" name="prev_id" id="prevId">
+    <input type="hidden" name="target_id" id="targetId">
+    <input type="hidden" name="next_id" id="nextId">
+    <input type="hidden" name="prev_sha" id="prevSha">
+    <input type="hidden" name="target_sha" id="targetSha">
+    <input type="hidden" name="next_sha" id="nextSha">
+    <div class="dialog-actions">
+      <button type="button" class="btn" id="cancelOrder">取消</button>
+      <button type="submit" class="btn accent" id="confirmOrder" disabled>确认开单（三张图未读齐）</button>
+    </div>
+  </form>
+</dialog>
+{% endif %}
 
 <section class="card">
   <h2>本镜头补拍单</h2>
@@ -98,6 +129,9 @@
       cell.querySelector('input[name="order"]').value = cell.dataset.id;
       cell.querySelector('.move-up').disabled = (i === 0);
       cell.querySelector('.move-down').disabled = (i === strip.children.length - 1);
+      // 调序后首尾帧的开单入口可用性可能变化，且旧的三帧选择已失效
+      const btn = cell.querySelector('.open-order');
+      if (btn) btn.disabled = (i === 0 || i === strip.children.length - 1);
     });
   }
   strip.addEventListener('click', (e) => {
@@ -110,8 +144,89 @@
       renumber();
     }
   });
+
+  // ---------- 开单核对弹窗：三张图都读好才可确认 ----------
+  const dialog = document.getElementById('orderDialog');
+  const form = document.getElementById('orderForm');
+  const confirmBtn = document.getElementById('confirmOrder');
+  const statusEl = document.getElementById('dialogStatus');
+  const SLOTS = ['prev', 'target', 'next'];
+  let loadedSlots = new Set();
+  let submitting = false;
+
+  function cellInfo(cell) {
+    return { id: cell.dataset.id, sha: cell.dataset.sha,
+             src: cell.querySelector('img').getAttribute('src') };
+  }
+
+  function refreshConfirmState() {
+    const ready = SLOTS.length === 3 && SLOTS.every(s => loadedSlots.has(s));
+    confirmBtn.disabled = !ready || submitting;
+    confirmBtn.textContent = ready
+      ? '确认开单'
+      : `确认开单（还差 ${3 - loadedSlots.size} 张图读取）`;
+    statusEl.textContent = ready
+      ? '三张图均已读取，请核对后确认开单。'
+      : '正在读取三张图…';
+  }
+
+  strip.addEventListener('click', (e) => {
+    if (!e.target.classList.contains('open-order')) return;
+    const cells = [...strip.querySelectorAll('.frame-cell')];
+    const idx = cells.indexOf(e.target.closest('.frame-cell'));
+    if (idx <= 0 || idx >= cells.length - 1) return; // 首尾帧防御
+    const trio = { prev: cellInfo(cells[idx - 1]),
+                   target: cellInfo(cells[idx]),
+                   next: cellInfo(cells[idx + 1]) };
+
+    loadedSlots = new Set();
+    submitting = false;
+    refreshConfirmState();
+    SLOTS.forEach(slot => {
+      const img = dialog.querySelector(`.confirm-img[data-slot="${slot}"]`);
+      const hashEl = dialog.querySelector(`.confirm-hash[data-slot="${slot}"]`);
+      // 强制重新拉取，确保「读好」的是当前要核对的字节，而不是旧缓存
+      img.onload = () => { loadedSlots.add(slot); refreshConfirmState(); };
+      img.onerror = () => {
+        loadedSlots.delete(slot);
+        statusEl.textContent = `${slot} 图片读取失败，请关闭后重试。`;
+        confirmBtn.disabled = true;
+      };
+      img.src = trio[slot].src + (trio[slot].src.includes('?') ? '&' : '?') + 'read=' + Date.now();
+      hashEl.textContent = trio[slot].sha.slice(0, 10) + '…';
+      hashEl.title = trio[slot].sha;
+      document.getElementById(slot + 'Id').value = trio[slot].id;
+      document.getElementById(slot + 'Sha').value = trio[slot].sha;
+      // 缓存命中时浏览器可能不再触发 onload，用 complete 兜底
+      if (img.complete && img.naturalWidth > 0) {
+        loadedSlots.add(slot);
+        refreshConfirmState();
+      }
+    });
+    if (typeof dialog.showModal === 'function') dialog.showModal();
+    else dialog.setAttribute('open', '');
+  });
+
+  document.getElementById('cancelOrder').addEventListener('click', () => dialog.close());
+
+  // 确认：普通表单提交。服务端在立即事务内核验三帧身份/相邻/内容，
+  // 通过则 302 到单据页；不通过则 302 回本页并以红色提示要求重选（本次不建单）。
+  // 这里只做一道前端防线：三张图没读齐时阻止提交。
+  form.addEventListener('submit', (ev) => {
+    const ready = SLOTS.every(s => loadedSlots.has(s));
+    if (!ready || submitting) {
+      ev.preventDefault();
+      statusEl.textContent = '三张图尚未全部读取，请稍候再确认。';
+      return;
+    }
+    submitting = true;
+    confirmBtn.disabled = true;
+    statusEl.textContent = '正在提交核对…';
+  });
+
   // 轮询 JSON，另一窗口的剪辑/交件结果 3 秒内自动浮现
   setInterval(async () => {
+    if (dialog.open) return; // 弹窗核对期间不抢刷新，避免打断读图
     try {
       const r = await fetch('{{ url_for("shots.shot_json", shot_id=shot.id) }}',
         { headers: { 'Accept': 'application/json' } });
@@ -119,10 +234,12 @@
       const data = await r.json();
       const countEl = document.querySelector('h2 .small');
       if (countEl) countEl.textContent = '（' + data.frame_count + ' / {{ max_frames }} 帧）';
-      // 帧增删或顺序变化时整页刷新，避免和用户正在做的调序操作打架
-      const ids = data.frames.map(f => String(f.id)).join(',');
-      const current = [...strip.querySelectorAll('input[name="order"]')].map(i => i.value).join(',');
-      if (ids !== current) location.reload();
+      // 帧增删、顺序变化或任一帧换图（sha 变化）都整页刷新，
+      // 保证摄影师开单前看到的帧条与服务端一致
+      const sig = data.frames.map(f => f.id + ':' + f.sha256).join(',');
+      const current = [...strip.querySelectorAll('.frame-cell')]
+        .map(c => c.dataset.id + ':' + c.dataset.sha).join(',');
+      if (sig !== current) location.reload();
     } catch (_) { /* 轮询失败静默 */ }
   }, 3000);
 })();

@@ -1,4 +1,13 @@
-"""补拍单：开单（锁三张原图）、交件判定、原图/新图/结论留档。"""
+"""补拍单：开单（锁三张原图）、交件判定、原图/新图/结论留档。
+
+并发要点（摄影师镜头页开单入口）：
+- 摄影师页面可能是旧的：另一窗口在最前面插帧会让「第 N 帧」指向别的帧，
+  交件换图会让某个 frame_id 的内容变成摄影师没看过的图。
+- 因此开单不再按 position 选帧，而是由页面提交三张图的 frame_id（身份）
+  与读图时看到的 sha256（内容）；服务端在 BEGIN IMMEDIATE 事务内重新核验：
+  三帧都还在、仍按原次序紧邻、内容哈希未变，才建单并 BLOB 留档，
+  任一条件不满足就要求重选，本次不建单。
+"""
 from flask import Blueprint
 from flask import abort
 from flask import current_app
@@ -38,7 +47,68 @@ def snapshots(db, order_id):
 
 
 def wants_json():
-    return request.path.endswith(".json") or request.accept_mimetypes.best == "application/json"
+    """是否走 JSON 应答（API/脚本），否则走 HTML 重定向 + flash（网页表单）。
+
+    显式信号：.json 端点，或调用方把 application/json 作为首选且不接受 HTML。
+    浏览器普通表单/导航的 Accept 首选是 text/html，故始终走 HTML 分支；
+    不能只凭 Accept「包含」application/json 判定——浏览器 fetch 默认就带它。
+    """
+    if request.path.endswith(".json"):
+        return True
+    return (
+        request.accept_mimetypes.best == "application/json"
+        and not request.accept_mimetypes.accept_html
+    )
+
+
+def load_trio_by_ids(tx, frame_ids):
+    """按 frame_id 取三帧，返回 {slot: row|None}（保持 prev/target/next 语义）。"""
+    return {
+        slot: tx.execute("SELECT * FROM frame WHERE id=?", (fid,)).fetchone()
+        for slot, fid in zip(("prev", "target", "next"), frame_ids)
+    }
+
+
+def validate_trio(tx, shot_id, frame_ids, expected_sha, hash_tail="核对时看到的原图"):
+    """核对摄影师确认时看到的三帧此刻是否仍可作为开单/交件依据。
+
+    frame_ids / expected_sha 均按 (prev, target, next) 次序给出。
+    expected_sha 为 None 时跳过内容哈希比对（预留；交件基线来自快照表）。
+    hash_tail 控制哈希不符时的提示尾句，区分开单/交件两个场景。
+    返回 (live, reasons)：live 为 {slot: row|None}，reasons 为空即通过。
+    判定只认三帧自身的 id 相邻关系与内容，不依赖固定位置，
+    所以镜头别处插帧、删帧、整体调序不影响结论。
+    """
+    if len(frame_ids) != 3 or len(set(frame_ids)) != 3:
+        return {}, ["三帧编号缺失或重复，无法核对"]
+    live = load_trio_by_ids(tx, frame_ids)
+    reasons = []
+    for slot in ("prev", "target", "next"):
+        if live[slot] is None:
+            reasons.append(f"{_slot_label(slot)}一帧已从帧条删除")
+
+    if not reasons:
+        p, t, n = live["prev"], live["target"], live["next"]
+        if not (p["shot_id"] == t["shot_id"] == n["shot_id"] == shot_id):
+            reasons.append("三帧已不属于同一镜头")
+        elif not (
+            t["position"] == p["position"] + 1
+            and n["position"] == t["position"] + 1
+        ):
+            reasons.append("三帧已不相邻或次序改变")
+        if not reasons and expected_sha is not None:
+            for slot, seen_hash in zip(("prev", "target", "next"), expected_sha):
+                if live[slot]["sha256"] != seen_hash:
+                    reasons.append(f"{_slot_label(slot)}帧图已不是{hash_tail}")
+    return live, reasons
+
+
+def _open_conflict(shot_id, message):
+    """开单核对失败：JSON 返回 409，HTML 回闪错误并回到镜头页，本次不建单。"""
+    if wants_json():
+        return jsonify(created=False, error=message), 409
+    flash(message, "error")
+    return redirect(url_for("shots.shot_detail", shot_id=shot_id))
 
 
 @bp.route("/orders/<int:order_id>")
@@ -76,29 +146,43 @@ def order_json(order_id):
 
 @bp.route("/shots/<int:shot_id>/orders", methods=["POST"])
 def open_order(shot_id):
-    """摄影师选中间一帧开单：冻结该帧与前后紧邻两帧的原图。"""
-    target = request.form.get("target_position", type=int)
+    """摄影师核对三张图后开单。
+
+    页面提交三张图的 frame_id（prev/target/next）与读图时看到的 sha256，
+    服务端在立即事务内重新核验三帧仍在、仍按原次序紧邻、内容未变，
+    才把三帧 BLOB 复制进 order_snapshot 留档并建单；否则提示重选、不建单。
+    """
+    raw_ids = [
+        request.form.get("prev_id", type=int),
+        request.form.get("target_id", type=int),
+        request.form.get("next_id", type=int),
+    ]
+    seen_sha = [
+        (request.form.get("prev_sha") or "").strip(),
+        (request.form.get("target_sha") or "").strip(),
+        (request.form.get("next_sha") or "").strip(),
+    ]
+    if any(fid is None for fid in raw_ids) or any(not h for h in seen_sha):
+        return _open_conflict(
+            shot_id, "开单信息不完整（缺少三帧编号或核对哈希），请重选目标帧后再开单。"
+        )
+
     db = get_db()
     with immediate_transaction(db) as tx:
-        frames = tx.execute(
-            "SELECT * FROM frame WHERE shot_id=? ORDER BY position, id", (shot_id,)
-        ).fetchall()
-        if not frames:
-            flash("该镜头还没有帧，无法开单。", "error")
-            return redirect(url_for("shots.shot_detail", shot_id=shot_id))
-        if target is None or not 0 <= target < len(frames):
-            flash("请选择一个有效的中间帧。", "error")
-            return redirect(url_for("shots.shot_detail", shot_id=shot_id))
-        if target == 0 or target == len(frames) - 1:
-            flash("中间帧必须前后都有紧邻帧（不能选首帧或末帧）。", "error")
-            return redirect(url_for("shots.shot_detail", shot_id=shot_id))
+        if tx.execute("SELECT 1 FROM shot WHERE id=?", (shot_id,)).fetchone() is None:
+            abort(404)
 
-        by_pos = {f["position"]: f for f in frames}
-        trio = [by_pos[target - 1], by_pos[target], by_pos[target + 1]]
+        live, reasons = validate_trio(tx, shot_id, raw_ids, seen_sha)
+        if reasons:
+            return _open_conflict(
+                shot_id,
+                "三帧核对未通过，请重选目标帧后再开单：" + "；".join(reasons) + "。本次未建单。",
+            )
+        trio = [live["prev"], live["target"], live["next"]]
 
         cur = tx.execute(
             "INSERT INTO reshoot_order(shot_id, target_position) VALUES(?,?)",
-            (shot_id, target),
+            (shot_id, live["target"]["position"]),
         )
         order_id = cur.lastrowid
         for (slot, _offset), frame in zip(SNAPSHOT_SLOTS, trio):
@@ -115,7 +199,10 @@ def open_order(shot_id):
                     frame["sha256"],
                 ),
             )
-    flash(f"补拍单 #{order_id} 已开，三张原图已留档。")
+
+    if wants_json():
+        return jsonify(created=True, order_id=order_id)
+    flash(f"补拍单 #{order_id} 已开，三张核对图已留档。")
     return redirect(url_for("orders.order_detail", order_id=order_id))
 
 
@@ -167,36 +254,13 @@ def submit(order_id):
         snap = {s["slot"]: s for s in snaps}
         target_snap = snap["target"]
 
-        # 用开单时的 frame_id 找三帧（别处增删不影响）
-        live = {
-            slot: tx.execute(
-                "SELECT * FROM frame WHERE id=?", (snap[slot]["frame_id"],)
-            ).fetchone()
-            for slot in ("prev", "target", "next")
-        }
-        reasons = []
-        for slot in ("prev", "target", "next"):
-            if live[slot] is None:
-                reasons.append(f"{_slot_label(slot)}一帧已从帧条删除")
-
+        # 用开单时的 frame_id 找三帧（别处增删不影响），哈希基线取开单留档
+        frame_ids = [snap[slot]["frame_id"] for slot in ("prev", "target", "next")]
+        baseline_sha = [snap[slot]["sha256"] for slot in ("prev", "target", "next")]
+        live, reasons = validate_trio(
+            tx, order["shot_id"], frame_ids, baseline_sha, hash_tail="开单时的原图"
+        )
         matched = not reasons
-        if matched:
-            # 三帧仍须按原次序相邻（position 连续、prev < target < next）
-            p, t, n = live["prev"], live["target"], live["next"]
-            if not (p["shot_id"] == t["shot_id"] == n["shot_id"] == order["shot_id"]):
-                matched = False
-                reasons.append("三帧已不属于同一镜头")
-            elif not (
-                t["position"] == p["position"] + 1
-                and n["position"] == t["position"] + 1
-            ):
-                matched = False
-                reasons.append("三帧已不相邻或次序改变")
-            if matched:
-                for slot in ("prev", "target", "next"):
-                    if live[slot]["sha256"] != snap[slot]["sha256"]:
-                        matched = False
-                        reasons.append(f"{_slot_label(slot)}帧图已不是开单时的原图")
 
         if matched:
             tx.execute(

@@ -10,13 +10,16 @@
 | --- | --- |
 | 一个镜头最多 24 帧 | 上传/插帧在事务内计数，超限拒绝（`app/shots.py` `add_frame`） |
 | 单张图片限 2 MiB、仅 PNG | `MAX_CONTENT_LENGTH=3MiB` 硬拦截（413 页）+ `validate_png` 校验签名/IHDR/IEND 与 2 MiB 业务上限 |
-| 开单选中间帧，冻结该帧与前后紧邻两帧原图 | `orders.open_order` 把三帧 **BLOB 复制** 进 `order_snapshot`，与帧条后续改动完全解耦；首尾帧不可开单 |
-| 交回时三帧仍按原次序相邻、仍是开单三张原图才替换 | `orders.submit` 在 `BEGIN IMMEDIATE` 事务内按开单 `frame_id` 找三帧，校验存在性、position 连续、sha256 一致 |
-| 镜头别处改动不影响替换 | 判定只认三帧自身的 id 相邻关系与内容，不依赖固定位置；末尾插帧、删头帧、整体调序均仍可通过 |
+| 开单先核对三张图，三张都读好才可确认 | 镜头页点「以此帧开补拍单」弹出核对框，目标图与前后两张参照图全部 `onload` 成功前确认按钮禁用（`shot.html`） |
+| 开单按帧身份而非帧位，防旧页串目标 | 页面提交 prev/target/next 三个 `frame_id` 与读图时的 `sha256`，不再提交 `target_position`；别窗前插帧不会让旧页开单落到别的帧（`orders.open_order`） |
+| 确认时三帧仍按原次序紧邻且都没换图才建单 | `open_order` 在 `BEGIN IMMEDIATE` 事务内按 id 重取三帧，校验存在性、position 连续、sha256 与读图一致，通过才把三帧 **BLOB 复制** 进 `order_snapshot` |
+| 一帧被删/换图、或三帧不再相邻 → 提示重选，本次不建单 | 任一核对不过返回 409（JSON）或红色 flash 重定向回镜头页（HTML 表单），不写 `reshoot_order`/`order_snapshot` |
+| 镜头别处插帧、删帧、调序不影响开单 | 判定只认三帧自身的 id 相邻关系与内容，不依赖固定位置；三帧整体移位但相对次序/内容不变仍可开单 |
+| 交回时三帧仍按原次序相邻、仍是开单三张原图才替换 | `orders.submit` 在 `BEGIN IMMEDIATE` 事务内按开单 `frame_id` 找三帧，校验存在性、position 连续、sha256 一致（与开单共用 `validate_trio`） |
 | 对不上：新图留单复看，帧条照旧 | mismatch 分支只更新单据（含新图 BLOB），不写 `frame` 表 |
 | 交件结果与帧条替换一起生效 | 两者在同一个 `BEGIN IMMEDIATE` 事务内提交，不可能出现半生效 |
 | 每单只收第一张有效 PNG，重送照报原结果 | 单据状态离开 `open` 后任何交件直接回原结论（JSON 带 `replayed: true`）；无效文件不消费单据 |
-| 传图期间照常剪辑 | 网页操作互不阻塞；所有写操作走短事务 + SQLite WAL + `busy_timeout=5000` |
+| 传图/读图期间照常剪辑 | 网页操作互不阻塞；所有写操作走短事务 + SQLite WAL + `busy_timeout=5000` |
 | 重启后可核对原图、新图、结论 | 图片全部以 BLOB 存 SQLite（命名卷 `/data`），无外部文件依赖 |
 
 并发模型：gunicorn 单 worker + 8 线程；SQLite `BEGIN IMMEDIATE` 把写事务串行化，
@@ -33,7 +36,7 @@ app/
   orders.py        补拍单蓝图（开单、交件判定、留档取图、JSON）
   templates/       base/index/shot/order/error 五个页面（3 秒轮询自动刷新）
   static/style.css
-tests/test_app.py  22 个 unittest 端到端用例
+tests/test_app.py  31 个 unittest 端到端用例
 scripts/live_walkthrough.py  对真实 HTTP 服务的两窗口冲突走查（仅用标准库）
 wsgi.py            gunicorn 入口
 Dockerfile / docker-compose.yml / entrypoint.sh
@@ -63,30 +66,36 @@ RESHOOT_DB=./data/reshot.db .venv/bin/gunicorn \
 ## 测试与走查
 
 ```bash
-# 1) 单元/端到端测试（Flask 测试客户端，临时库，22 项）
+# 1) 单元/端到端测试（Flask 测试客户端，临时库，31 项）
 .venv/bin/python -m unittest tests.test_app -v
 
 # 2) 两窗口冲突走查（先起好网站）
 .venv/bin/python -I scripts/live_walkthrough.py http://127.0.0.1:8000
 ```
 
-走查覆盖：开单留档 → 上传期间插帧/删帧/调序 → 交件通过并替换 → 重送幂等 →
-三帧中插帧导致 mismatch 且帧条不动 → 调序拆散三帧 mismatch → 无效文件不消费单据。
+走查覆盖：身份+哈希开单留档 → 旧页前插帧仍锁定原三帧 → 别窗换图后旧页开单被拒（不建单）→
+上传期间插帧/删帧/调序 → 交件通过并替换 → 重送幂等 → 三帧中插帧导致 mismatch 且帧条不动 →
+确认前删帧/调序拆散三帧开单被拒 → 调序拆散三帧 mismatch → 无效文件不消费单据。
 
 ## 主要 HTTP 接口
 
 - `POST /shots` 建镜头；`GET /shots/<id>` 剪辑台；`GET /shots/<id>.json` 轮询数据
 - `POST /shots/<id>/frames`（multipart，可选 `position` 插入，缺省追加）
 - `POST /frames/<id>/delete`；`POST /shots/<id>/reorder`（重复字段 `order`）
-- `POST /shots/<id>/orders`（`target_position`）开单
+- `POST /shots/<id>/orders`（`prev_id/target_id/next_id` + 三张图的 `*_sha`）开单；
+  网页表单走 HTML 重定向 + flash，`Accept: application/json`（且不接受 HTML）时返回
+  `200 {created,order_id}` 或 `409 {created:false,error}`
 - `GET /orders/<id>` 单据页；`GET /orders/<id>.json` 单据数据
 - `POST /orders/<id>/submit`（multipart；`Accept: application/json` 时返回 JSON 判定）
 - `GET /frames/<id>/raw`、`/snapshots/<id>/raw`、`/orders/<id>/new-raw` 取图
 
 ## 待办 / 已知边界
 
-- 本沙箱无 Docker 守护进程，Compose 文件只做了 YAML 校验与同参数 gunicorn 实测，
-  未实际 `docker compose up`；需在有 Docker 的环境验收一次。
+- 本沙箱无 Docker 守护进程，未能实际 `docker compose up`；已用与 `entrypoint.sh`
+  完全相同的 gunicorn 参数（单 worker、8 线程）本地起服务，并通过 HTTP 走查脚本与
+  无头浏览器两窗口自测，需在有 Docker 的环境再 `docker compose up --build` 验收一次。
 - 无账号/权限体系，剪辑员与摄影师共享同一界面（按角色分工而非登录隔离）。
 - 图片 BLOB 入库，超大流量场景可换对象存储；当前 24 帧 × 2 MiB 的体量下 SQLite 足够。
 - 没有删除镜头/补拍单的界面（外键按 RESTRICT 防护误删）。
+- 开单核对依赖浏览器加载三张图；若用户禁用 JavaScript，则看不到核对弹窗，
+  服务端仍会对直接提交做完整身份/相邻/哈希校验（不合法即 409 拒绝），不会误建单。

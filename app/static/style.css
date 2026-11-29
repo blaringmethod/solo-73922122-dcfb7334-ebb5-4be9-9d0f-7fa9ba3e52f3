@@ -57,3 +57,16 @@ th, td { text-align: left; padding: 0.5rem 0.6rem; border-bottom: 1px solid #edf
 .mini-form { margin: 0; }
 .new-image { max-width: 360px; max-height: 260px; background: #eef1f4; border-radius: 6px; }
 .verdict { border-top: 1px dashed #cbd2d9; padding-top: 0.8rem; }
+/* 开单三图核对弹窗 */
+.order-dialog {
+  border: 1px solid #cbd2d9; border-radius: 12px; padding: 1.25rem 1.5rem;
+  max-width: 760px; width: calc(100% - 2rem);
+  box-shadow: 0 18px 48px rgba(15, 23, 42, 0.28);
+}
+.order-dialog::backdrop { background: rgba(15, 23, 42, 0.45); }
+.order-dialog h3 { margin: 0 0 0.4rem; }
+.confirm-trio { margin: 0.8rem 0; }
+.confirm-trio .frame-cell.target { border-color: #2f855a; box-shadow: 0 0 0 1px #2f855a inset; }
+.dialog-status { min-height: 1.2em; margin: 0.4rem 0 0.8rem; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 0.6rem; }
+#confirmOrder:disabled { background: #a0aec0; cursor: not-allowed; }
